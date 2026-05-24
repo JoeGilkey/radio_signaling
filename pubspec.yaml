@@ -1,0 +1,37 @@
+name: radio_signaling
+description: >-
+  Pure-Dart decoders for public-safety radio signaling protocols (MDC-1200,
+  and more) from PCM audio. No FFI, no native code, no audio capture — just
+  decoders.
+version: 0.1.0
+repository: https://github.com/JoeGilkey/radio_signaling
+issue_tracker: https://github.com/JoeGilkey/radio_signaling/issues
+documentation: https://pub.dev/documentation/radio_signaling/latest/
+
+environment:
+  sdk: ^3.4.0
+
+# Topics improve pub.dev discoverability and contribute to the package score.
+topics:
+  - audio
+  - dsp
+  - radio
+  - public-safety
+  - decoder
+
+# Declare platforms explicitly. This package is pure Dart and runs anywhere
+# Dart runs — including server VMs without a display.
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+dependencies:
+  meta: ^1.12.0
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0
