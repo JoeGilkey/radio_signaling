@@ -1,9 +1,9 @@
 name: radio_signaling
 description: >-
   Pure-Dart decoders for public-safety radio signaling protocols (MDC-1200,
-  and more) from PCM audio. No FFI, no native code, no audio capture — just
-  decoders.
-version: 0.1.0
+  P25/TPS, and more) from PCM audio. No FFI, no native code, no audio capture
+  — just decoders.
+version: 0.2.0
 repository: https://github.com/JoeGilkey/radio_signaling
 issue_tracker: https://github.com/JoeGilkey/radio_signaling/issues
 documentation: https://pub.dev/documentation/radio_signaling/latest/

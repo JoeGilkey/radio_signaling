@@ -19,4 +19,5 @@
 /// what's not yet implemented (real inner-code error correction).
 library;
 
+export 'src/tools/c4fm_synthesizer.dart';
 export 'src/tools/mdc1200_synthesizer.dart';

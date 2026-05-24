@@ -50,10 +50,23 @@ Future<void> main(List<String> args) async {
   final format = PcmFormat(sampleRate: wav.sampleRate);
   final bus = DecoderBus(format: format)..register(Mdc1200Decoder());
 
+  // Register the TPS detector if the sample rate supports it (≥ 19200 Hz).
+  // Otherwise note in the output that TPS detection is skipped.
+  try {
+    bus.register(TpsDetector(format: format));
+  } on ArgumentError {
+    stderr.writeln(
+      'Note: sample rate ${wav.sampleRate} Hz is too low for TPS '
+      'detection (need ≥ 19200 Hz). Running MDC-1200 only.',
+    );
+  }
+
   var totalDecodes = 0;
   final sub = bus.signals.listen((s) {
     totalDecodes++;
     if (s is Mdc1200Event) {
+      stdout.writeln('[${_format(s.streamTime)}] $s');
+    } else if (s is TpsBurstEvent) {
       stdout.writeln('[${_format(s.streamTime)}] $s');
     } else {
       stdout.writeln('[${_format(s.streamTime)}] $s');

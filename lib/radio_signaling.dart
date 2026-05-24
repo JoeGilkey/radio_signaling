@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /// Pure-Dart decoders for public-safety radio signaling protocols
-/// (MDC-1200, with more to come) from PCM audio.
+/// (MDC-1200, P25/TPS, with more to come) from PCM audio.
 ///
 /// This package is **decoders only**: no audio capture, no playback, no
 /// MP3 handling, no HTTP fetching. The consumer pushes mono PCM into a
@@ -30,11 +30,15 @@
 ///
 /// ## What this package decodes
 ///
-/// - **MDC-1200**: v0.1 — full protocol implementation with sync
+/// - **MDC-1200** (v0.1): full protocol implementation with sync
 ///   detection, 16×7 block de-interleaver, payload extraction, and
 ///   verified CRC. See [Mdc1200Decoder].
-/// - **Motorola Fireground**: v0.2+ — API stub present, not yet
-///   implemented. See [FiregroundDecoder].
+/// - **TPS / P25 Phase 1** (v0.2, detection-only): C4FM symbol
+///   slicing, P25 frame sync detection, partial NID decode (NAC,
+///   DUID, BCH integrity). See [TpsDetector]. Payload decoding
+///   (unit IDs, emergency flags) is a future version.
+/// - **Motorola Fireground**: API stub present, not yet implemented.
+///   See [FiregroundDecoder].
 ///
 /// ## Test-signal synthesis
 ///
@@ -58,3 +62,5 @@ export 'src/core/signal_decoder.dart';
 export 'src/decoders/fireground/fireground_decoder.dart';
 export 'src/decoders/mdc1200/mdc1200_decoder.dart';
 export 'src/decoders/mdc1200/mdc1200_event.dart';
+export 'src/decoders/p25/tps_detector.dart';
+export 'src/decoders/p25/tps_event.dart';

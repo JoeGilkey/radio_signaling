@@ -7,21 +7,25 @@ Pure-Dart decoders for public-safety radio signaling protocols from PCM
 audio. No FFI, no native code, no audio capture, no playback. You push
 mono PCM into a `DecoderBus`; it emits a stream of decoded events.
 
-> **v0.1 status**: the MDC-1200 decoder implements the full
+> **v0.2 status**: the MDC-1200 decoder implements the full
 > on-the-air codeword layout (16×7 block de-interleaver, 112-bit
-> codewords, LSB-first packing, verified CRC parameters). It should
-> decode real off-air audio, but **it has not yet been tested against
-> captured Motorola bursts** — until that's done, treat the
-> real-world success rate as unknown. The synthetic round-trip,
-> the protocol semantics, and the CRC vectors are all verified
-> against a working production decoder.
+> codewords, LSB-first packing, verified CRC parameters). The new
+> TPS detector (Motorola TPS / P25 Phase 1 control-channel bursts
+> over analog FM) detects P25 frame syncs and partially decodes
+> the NID for NAC and DUID. Neither decoder has yet been validated
+> against real off-air audio — synthetic round-trip and protocol
+> semantics are verified, but real-world success rate is unknown
+> until field captures are tested. The CRC parameters and BCH
+> generator polynomial are both verified against independent
+> reference computations.
 
 ## Status
 
 | Protocol     | Status | Notes                                                                |
 | ------------ | ------ | -------------------------------------------------------------------- |
 | MDC-1200     | v0.1   | Full protocol layout; awaiting real-audio validation.                |
-| Fireground   | stub   | API committed; implementation pending v0.2+.                         |
+| TPS / P25 Phase 1 | v0.2 detect-only | Frame sync + NID (NAC, DUID, integrity); no payload yet. |
+| Fireground   | stub   | API committed; implementation pending future version.                |
 | DTMF         | —      | Future.                                                              |
 | Two-tone seq | —      | Future.                                                              |
 
@@ -29,7 +33,7 @@ mono PCM into a `DecoderBus`; it emits a stream of decoded events.
 
 ```yaml
 dependencies:
-  radio_signaling: ^0.1.0
+  radio_signaling: ^0.2.0
 ```
 
 ## Quickstart
@@ -65,6 +69,38 @@ final bus = DecoderBus(format: PcmFormat.pcm22050Mono)
   ..register(FiregroundDecoder()); // no-op in v0.1; harmless to register
 ```
 
+### TPS / P25 Phase 1 detection (v0.2)
+
+For Motorola TPS bursts (P25 Phase 1 data bursts over an analog FM
+channel, as used by FDNY and many other fireground systems):
+
+```dart
+import 'package:radio_signaling/radio_signaling.dart';
+
+void main() {
+  // TPS uses 4800-baud C4FM. Default 48 kHz audio gives a comfortable
+  // 10 samples per symbol; 22050 Hz would be marginal.
+  final bus = DecoderBus(format: PcmFormat.pcm48000Mono)
+    ..register(TpsDetector());
+
+  bus.signals.listen((s) {
+    if (s is TpsBurstEvent && s.passedIntegrityChecks) {
+      print('TPS burst: NAC=0x${s.nac?.toRadixString(16)} '
+            'type=${s.dataUnitType?.name} '
+            'at ${s.streamTime.inMilliseconds}ms');
+    }
+  });
+
+  // Feed audio:
+  //   bus.pushFloat32(samples);
+}
+```
+
+The detector reports the NAC (Network Access Code, 12 bits) and the
+data-unit type (TSBK, HDU, LDU, etc.) from the NID. v0.2 does *not*
+extract the 7-digit unit ID or emergency flag from the payload — that
+requires the full P25 decoder planned for v0.3.
+
 ## What it's for, and what it's not
 
 **For**: building a Flutter or Dart application that consumes scanner
@@ -74,9 +110,13 @@ GPL dependencies or shelling out to a native binary.
 
 **Not for**: capturing audio from devices (use `record` or
 `flutter_sound`), playing audio (use `just_audio`), fetching streams
-over HTTP (use `http` or the audio-player packages), or decoding
-trunked/digital protocols like P25, DMR, NXDN — those are out of
-scope and a different problem entirely.
+over HTTP (use `http` or the audio-player packages), or full
+trunked-control-channel decoding for P25, DMR, NXDN — those are
+much larger projects than this package.
+
+P25 *detection-and-NID* is in scope as of v0.2 (see TPS section
+below); full P25 voice/data decoding remains out of scope and would
+warrant its own package.
 
 ## Why MDC-1200 first
 

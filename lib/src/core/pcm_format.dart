@@ -37,6 +37,13 @@ final class PcmFormat {
   /// source if you have the option.
   static const PcmFormat pcm44100Mono = PcmFormat(sampleRate: 44100);
 
+  /// 48000 Hz mono — typical for modern audio interfaces and SDR
+  /// capture chains.
+  ///
+  /// The recommended sample rate for the P25/TPS detector: gives a
+  /// comfortable 10 samples per symbol at 4800 baud C4FM.
+  static const PcmFormat pcm48000Mono = PcmFormat(sampleRate: 48000);
+
   /// Sample rate in samples per second (Hz).
   final int sampleRate;
 
