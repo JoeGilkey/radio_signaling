@@ -7,8 +7,12 @@ import 'package:radio_signaling/src/dsp/goertzel.dart';
 import 'package:test/test.dart';
 
 /// Generate a sine wave of [frequency] Hz at [sampleRate] for [numSamples].
-List<double> _sine(double frequency, int sampleRate, int numSamples,
-    {double amplitude = 1.0}) {
+List<double> _sine(
+  double frequency,
+  int sampleRate,
+  int numSamples, {
+  double amplitude = 1.0,
+}) {
   final out = List<double>.filled(numSamples, 0.0);
   final dPhase = 2.0 * math.pi * frequency / sampleRate;
   for (var i = 0; i < numSamples; i++) {
@@ -50,7 +54,7 @@ void main() {
 
       final ratio = g1200.magnitudeSquared() / g1800.magnitudeSquared();
       expect(ratio, greaterThan(10.0),
-          reason: 'on-target energy should dominate off-target by >10x');
+          reason: 'on-target energy should dominate off-target by >10x',);
     });
 
     test('feedRange and feed produce equivalent results', () {

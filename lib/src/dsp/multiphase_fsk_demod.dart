@@ -11,6 +11,25 @@ import 'dart:math' as math;
 /// demodulators in parallel at staggered phase offsets — whichever
 /// happens to land on the correct symbol boundary wins.
 ///
+/// ## Status: pending real-audio validation
+///
+/// **v0.1 ships this demodulator as API-available but unvalidated.**
+/// The structure is a verbatim port of a working production C#
+/// decoder that operates on real off-air audio (typically at 8000 Hz
+/// sample rates). However, on this package's perfectly clean
+/// synthesizer output the demod currently produces a doubled-period
+/// bit pattern — the FIR's discriminator response to alternating
+/// mark/space symbols differs from what it sees on band-limited FM
+/// channel audio in practice. The Goertzel demodulator
+/// ([Mdc1200Demodulator.goertzel], the default) is the validated
+/// path; switch to multi-phase only if you have a known-good real
+/// audio source and want to experiment.
+///
+/// The integration test for this demod is currently `skip`-marked
+/// pending real-audio validation. If you have captured Motorola
+/// bursts and can confirm or deny this demodulator's behavior, please
+/// file an issue with the audio.
+///
 /// ## How it works
 ///
 /// Five independent demodulators run concurrently. Each:
@@ -51,9 +70,8 @@ import 'dart:math' as math;
 ///
 /// The combination coefficients `(-0.60, 0.97)` and the ring indices
 /// `(1, 3)` vs `(7, 9)` are taken verbatim from a working production
-/// decoder. They produce a narrow correlation peak that distinguishes
-/// 1200 Hz from 1800 Hz tones over a half-symbol-period window. Do
-/// not adjust without test data.
+/// decoder targeting 8000 Hz sample rates. The exact response at
+/// other sample rates may differ; do not adjust without test data.
 ///
 /// ## Reference
 ///
@@ -63,7 +81,7 @@ final class MultiPhaseFskDemod {
   /// Creates a multi-phase demod for audio at [sampleRate] Hz.
   MultiPhaseFskDemod({required this.sampleRate})
       : assert(sampleRate >= 4800,
-            'sampleRate must be at least 4800 (4x baud)') {
+            'sampleRate must be at least 4800 (4x baud)',) {
     _phaseIncrement = 5.0 * 2.0 * math.pi * 1200.0 / sampleRate;
     for (var i = 0; i < _numDemods; i++) {
       _phases[i] = i * (2.0 * math.pi / _numDemods);

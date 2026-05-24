@@ -120,7 +120,7 @@ final class WavData {
     }
 
     final view = ByteData.view(bytes.buffer, bytes.offsetInBytes,
-        bytes.lengthInBytes);
+        bytes.lengthInBytes,);
 
     var pos = 12;
     int? sampleRate;
@@ -154,11 +154,11 @@ final class WavData {
     }
     if (audioFormat != 1) {
       throw FormatException(
-          'Only linear PCM (format 1) supported, got format $audioFormat');
+          'Only linear PCM (format 1) supported, got format $audioFormat',);
     }
     if (bitsPerSample != 16) {
       throw FormatException(
-          'Only 16-bit PCM supported, got $bitsPerSample-bit');
+          'Only 16-bit PCM supported, got $bitsPerSample-bit',);
     }
     if (dataBytes == null) {
       throw const FormatException('Missing data chunk');

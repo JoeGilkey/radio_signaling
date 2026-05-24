@@ -42,9 +42,9 @@ final class SyncWordDetector {
   })  : _mask = patternBits == 64 ? -1 : (1 << patternBits) - 1,
         _pattern = pattern & (patternBits == 64 ? -1 : (1 << patternBits) - 1) {
     assert(patternBits >= 1 && patternBits <= 64,
-        'patternBits must be in 1..64');
+        'patternBits must be in 1..64',);
     assert(tolerance >= 0 && tolerance <= patternBits,
-        'tolerance must be in 0..patternBits');
+        'tolerance must be in 0..patternBits',);
   }
 
   /// Number of bits in the sync pattern.

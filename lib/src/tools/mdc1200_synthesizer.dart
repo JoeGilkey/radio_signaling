@@ -88,7 +88,7 @@ final class Mdc1200Synthesizer {
     assert(arg >= 0 && arg <= 0xFF, 'arg must be a byte');
     assert(unitId >= 0 && unitId <= 0xFFFF, 'unitId must be a 16-bit value');
     assert(amplitude > 0.0 && amplitude <= 1.0,
-        'amplitude must be in (0, 1]');
+        'amplitude must be in (0, 1]',);
 
     final dataBits = _buildSinglePayloadBits(
       opcode: opcode,
@@ -122,7 +122,7 @@ final class Mdc1200Synthesizer {
     int trailingSilenceMs = 10,
   }) {
     assert(secondaryBytes.length == 4,
-        'secondaryBytes must be exactly 4 bytes (was ${secondaryBytes.length})');
+        'secondaryBytes must be exactly 4 bytes (was ${secondaryBytes.length})',);
 
     final dataBits = _buildDoublePayloadBits(
       opcode: opcode,

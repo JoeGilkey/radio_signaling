@@ -61,7 +61,7 @@ Uint8List _encodeWav(Int16List samples, {required int sampleRate}) {
   const channels = 1;
   const bitsPerSample = 16;
   final byteRate = sampleRate * channels * bitsPerSample ~/ 8;
-  final blockAlign = channels * bitsPerSample ~/ 8;
+  const blockAlign = channels * bitsPerSample ~/ 8;
   final dataSize = samples.length * 2;
   final fileSize = 36 + dataSize;
 
@@ -97,7 +97,7 @@ Uint8List _encodeWav(Int16List samples, {required int sampleRate}) {
   builder.add(samples.buffer.asUint8List(
     samples.offsetInBytes,
     samples.lengthInBytes,
-  ));
+  ),);
 
   return builder.toBytes();
 }

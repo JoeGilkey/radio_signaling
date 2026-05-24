@@ -78,7 +78,7 @@ final class Mdc1200Interleaver {
   /// 6..13 are redundancy (caller usually discards).
   static List<int> deinterleave(List<int> bits) {
     assert(bits.length == codewordBits,
-        'Expected $codewordBits bits, got ${bits.length}');
+        'Expected $codewordBits bits, got ${bits.length}',);
 
     // Column-by-column readout.
     final logical = List<int>.filled(codewordBits, 0);
@@ -111,7 +111,7 @@ final class Mdc1200Interleaver {
   /// real convolutional redundancy); the decoder will discard them.
   static List<int> interleave(List<int> bytes) {
     assert(bytes.length == codewordBytes,
-        'Expected $codewordBytes bytes, got ${bytes.length}');
+        'Expected $codewordBytes bytes, got ${bytes.length}',);
 
     // Unpack bytes LSB-first into logical bits.
     final logical = List<int>.filled(codewordBits, 0);

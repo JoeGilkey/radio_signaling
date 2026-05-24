@@ -61,15 +61,16 @@ production MDC-1200 decoder.
 The MDC-1200 decoder offers two demodulators via the `demodulator`
 constructor parameter:
 
-- `Mdc1200Demodulator.goertzel` (default): two Goertzel filters at
-  1200/1800 Hz with Mueller-Müller-style symbol-clock recovery.
-  Best at clean SNR.
-- `Mdc1200Demodulator.multiPhase`: five parallel non-coherent
-  demodulators at staggered phase offsets, each with its own framing
-  pipeline. No clock-recovery feedback loop — one of the phases
-  inherently aligns with the transmitted symbol clock. More robust
-  on burst transients, simpler internally.
+- `Mdc1200Demodulator.goertzel` (default, **validated**): two Goertzel
+  filters at 1200/1800 Hz with Mueller-Müller-style symbol-clock
+  recovery. Used by all passing integration tests.
+- `Mdc1200Demodulator.multiPhase` (**pending real-audio validation**):
+  five parallel non-coherent demodulators at staggered phase offsets,
+  each with its own framing pipeline. A verbatim port of a working
+  production C# decoder that targets 8000 Hz real off-air audio. On
+  the package's clean synthesizer output it currently produces an
+  incorrect bit pattern, so its integration test is `skip`-marked.
+  The API is exposed for experimentation; treat as experimental.
 
-At clean SNR both produce identical results. The multi-phase demod
-is the recommended fallback if real-world testing shows the Goertzel
-has trouble locking on a particular signal source.
+Use `goertzel` unless you have a specific reason to try `multiPhase`
+with real audio.

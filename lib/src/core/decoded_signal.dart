@@ -41,7 +41,7 @@ abstract base class DecodedSignal {
     required this.quality,
     required this.passedIntegrityChecks,
   })  : assert(quality >= 0.0 && quality <= 1.0,
-            'quality must be in [0.0, 1.0]'),
+            'quality must be in [0.0, 1.0]',),
         assert(streamTime >= Duration.zero, 'streamTime must be non-negative');
 
   /// Identifier of the decoder that produced this signal.

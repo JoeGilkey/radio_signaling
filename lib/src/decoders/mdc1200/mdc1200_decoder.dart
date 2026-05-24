@@ -222,12 +222,21 @@ final class Mdc1200Decoder implements SignalDecoder {
 /// Demodulator choices for [Mdc1200Decoder].
 enum Mdc1200Demodulator {
   /// Two Goertzel filters + Mueller-Müller-style symbol-clock recovery.
-  /// Default. Best at clean SNR. See [FskSymbolSlicer].
+  /// Default. Best at clean SNR. Validated against synthetic
+  /// codewords end-to-end. See [FskSymbolSlicer].
   goertzel,
 
   /// Five parallel non-coherent demodulators at staggered phase
   /// offsets, each feeding its own framing pipeline. No clock
   /// recovery needed (one of the phases wins).
+  ///
+  /// **v0.1 status: pending real-audio validation.** This demodulator
+  /// is a port of a working production C# decoder, but its FIR was
+  /// tuned for real off-air audio (typically at 8000 Hz). On clean
+  /// synthesizer output it currently produces an incorrect bit
+  /// pattern, so the integration test for it is skipped. The API is
+  /// exposed for experimentation with real audio sources. Use
+  /// [goertzel] unless you have a specific reason to try this.
   /// See [MultiPhaseFskDemod].
   multiPhase,
 }

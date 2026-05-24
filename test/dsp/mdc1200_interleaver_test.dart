@@ -57,24 +57,23 @@ void main() {
         expect(bits[i], equals(0), reason: 'expected bits[$i]=0');
       }
 
-      // bytes[0] = 0x02 — only bit 1 is set. logical[1] = 1,
-      // which goes to bits[(1*16)+0] = bits[16].
+      // bytes[0] = 0x02 — only bit 1 is set in logical position.
+      //   logical[1] -> lbc=1, where lbc=i*7+j, so i=0, j=1.
+      //   bit position = j*16+i = 1*16+0 = 16.
       final bytes2 = <int>[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
       final bits2 = Mdc1200Interleaver.interleave(bytes2);
       expect(bits2[16], equals(1));
-      // Wait — let me recompute. logical[1] -> lbc=1. lbc=1 means
-      // i=0, j=1 (since lbc=i*7+j). So bit position = j*16+i = 1*16+0 = 16. ✓
       for (var i = 0; i < 112; i++) {
         expect(bits2[i], equals(i == 16 ? 1 : 0),
-            reason: 'expected bits2[$i]=${i == 16 ? 1 : 0}');
+            reason: 'expected bits2[$i]=${i == 16 ? 1 : 0}',);
       }
     });
 
     test('asserts on wrong input size', () {
       expect(() => Mdc1200Interleaver.interleave(<int>[0, 1, 2]),
-          throwsA(isA<AssertionError>()));
+          throwsA(isA<AssertionError>()),);
       expect(() => Mdc1200Interleaver.deinterleave(<int>[0, 1, 2]),
-          throwsA(isA<AssertionError>()));
+          throwsA(isA<AssertionError>()),);
     });
   });
 }

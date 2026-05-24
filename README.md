@@ -169,12 +169,20 @@ PCM ─► FskSymbolSlicer ─► raw bits ─► (differential decode) ─► d
                                                           Mdc1200Event
 ```
 
-The multi-phase demodulator path is the same except it runs five
-independent pipelines in parallel — each phase has its own sync
-detector, codeword buffer, and CRC check. Whichever phase aligns
-with the transmitted symbol clock emits the event; the others
-produce noise that never matches sync. Choose via
-`Mdc1200Decoder(demodulator: Mdc1200Demodulator.multiPhase)`.
+A second demodulator path, `Mdc1200Demodulator.multiPhase`, is
+exposed in the API. It runs five independent demod pipelines at
+staggered phase offsets — each phase has its own sync detector,
+codeword buffer, and CRC check. Whichever phase aligns with the
+transmitted symbol clock emits the event; the others produce noise
+that never matches sync.
+
+The multi-phase demod is a verbatim port of a working production C#
+decoder that targets 8000 Hz real off-air audio. **On this package's
+clean synthesizer output it currently produces an incorrect bit
+pattern**, and its integration test is `skip`-marked pending
+validation against captured Motorola bursts. The API is exposed for
+experimentation; use `Mdc1200Demodulator.goertzel` (the default) for
+anything you depend on.
 
 ## Testing
 

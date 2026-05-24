@@ -147,7 +147,7 @@ final class Mdc1200FramingPipeline {
         secondary: null,
         crcOk: true,
         avgQuality: avgQuality,
-      ));
+      ),);
     }
     // Note: we don't speculatively emit on CRC failure in this design
     // — the multi-phase demod produces lots of garbage on the wrong
@@ -175,7 +175,7 @@ final class Mdc1200FramingPipeline {
       secondary: Uint8List.fromList(secondary),
       crcOk: crcOk,
       avgQuality: combinedQuality,
-    ));
+    ),);
     _resetForNextBurst();
   }
 
