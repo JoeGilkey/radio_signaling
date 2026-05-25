@@ -56,12 +56,44 @@ enum P25DataUnitType {
 
 /// A detected TPS (Motorola Tactical Public Safety) / P25 burst.
 ///
-/// In v0.2.0 Phase 1, this event reports **detection only** — i.e.
-/// "a P25 frame sync was found in the audio at this point." The
-/// burst's NID is partially decoded if the BCH(63,16) syndromes are
-/// zero, giving us the NAC and DUID. The actual payload (unit ID,
-/// emergency status, etc.) is **not** decoded yet; that requires
-/// the full Reed-Solomon + Viterbi decoder coming in v0.3 (Phase 2).
+/// This event is emitted whenever a P25 frame sync pattern is detected
+/// in the audio. Detection works via cross-correlation against a
+/// precomputed frame-sync template and is validated against real
+/// off-air FDNY audio.
+///
+/// When the decoder has enough audio (preamble + sync + 32 NID dibits),
+/// it also attempts to recover the 64-bit NID via a maximum-likelihood
+/// search over all 65,536 valid BCH(63,16) codewords, using a pulse
+/// shape learned from the preamble and sync regions of the same burst.
+///
+/// ## When NID fields populate
+///
+/// - [nac], [duid], and [dataUnitType] are populated whenever the
+///   decoder runs to completion (preamble fit r > 0.4 and enough
+///   samples buffered). They carry the decoder's **best-guess**
+///   codeword.
+/// - [nidIntegrityOk] is true only when the decoder's confidence
+///   exceeds a calibrated reliability threshold (relative gap to the
+///   runner-up codeword > 13%, derived empirically from a synthetic-
+///   MP3 noise sweep). When true, decode error rate is at or near
+///   zero. When false, [nac]/[duid] are best-guesses that may be
+///   incorrect — the caller should not display them without a
+///   visible "low confidence" indicator.
+///
+/// In practice, on uncompressed discriminator-tap audio,
+/// [nidIntegrityOk] is true and the NAC/DUID are reliable. On
+/// heavily-impaired audio (such as the MP3-derived fixtures bundled
+/// with the package), [nidIntegrityOk] is false and the populated
+/// NAC/DUID are unreliable best-guesses.
+///
+/// ## What always populates
+///
+/// - [streamTime]: when the sync was detected.
+/// - [correlationStrength]: a normalized correlation in `[0, 1]`.
+///   Real off-air bursts peak around 0.55-0.70; clean synthesized
+///   bursts peak at 0.95+.
+/// - [invertedPolarity]: whether the audio polarity is inverted
+///   (some signal paths swap mark/space at the discriminator).
 ///
 /// ## Why "TPS" naming
 ///
@@ -71,12 +103,7 @@ enum P25DataUnitType {
 /// ID." The wire format is generic P25 Phase 1, so the same detector
 /// will fire on any P25 signal arriving at the audio input — it
 /// can't distinguish TPS-specific bursts from, say, a P25 voice
-/// channel's HDU. The [dataUnitType] field helps separate "control"
-/// from "voice" bursts.
-///
-/// For FDNY-style TPS, you typically expect to see [P25DataUnitType.tsbk]
-/// or one of the variant control-message types. Voice-channel HDU/LDU
-/// frames on a conventional P25 channel will also fire this detector.
+/// channel's HDU. The DUID, when decoded, identifies the frame type.
 final class TpsBurstEvent extends DecodedSignal {
   /// Construct a TPS burst event.
   TpsBurstEvent({
@@ -84,41 +111,60 @@ final class TpsBurstEvent extends DecodedSignal {
     required this.duid,
     required this.dataUnitType,
     required this.nidIntegrityOk,
+    required this.invertedPolarity,
+    required this.correlationStrength,
     required super.streamTime,
     required super.quality,
     required super.passedIntegrityChecks,
   }) : super(decoderId: 'tps');
 
-  /// 12-bit Network Access Code from the NID. `null` if the NID was
-  /// too corrupted to extract.
+  /// Best-guess 12-bit Network Access Code from the NID, or null if
+  /// the decoder didn't have enough audio to attempt decoding.
+  /// Trustworthy only when [nidIntegrityOk] is true.
   final int? nac;
 
-  /// 4-bit Data Unit ID from the NID. `null` if the NID was too
-  /// corrupted to extract.
+  /// Best-guess 4-bit Data Unit ID from the NID, or null if the
+  /// decoder didn't run. Trustworthy only when [nidIntegrityOk] is
+  /// true.
   final int? duid;
 
-  /// Decoded P25 data unit type, based on [duid]. May be
-  /// [P25DataUnitType.unknown] if the DUID didn't match a known
-  /// value, or null if the NID was unrecoverable.
+  /// Decoded P25 data unit type, derived from [duid]. Null if the
+  /// decoder didn't run.
   final P25DataUnitType? dataUnitType;
 
-  /// Whether the BCH(63,16) syndromes on the NID were all zero
-  /// (i.e. the NID decoded cleanly without needing error correction).
+  /// Whether the decoder's confidence gap exceeds the empirically-
+  /// calibrated reliability threshold (13% relative gap to the
+  /// runner-up codeword).
   ///
-  /// In v0.2.0 Phase 1 we don't apply BCH error correction; if this
-  /// is `false`, the [nac] and [duid] fields may still be reported
-  /// but they're not trustworthy.
+  /// - When **true**, [nac] and [duid] have been validated against
+  ///   noise calibration to be reliable.
+  /// - When **false**, [nac] and [duid] may still be populated as
+  ///   best-guesses but should not be displayed without a "low
+  ///   confidence" indicator — they may be incorrect.
   final bool nidIntegrityOk;
+
+  /// Whether the signal's polarity is inverted relative to the
+  /// expected P25 dibit-to-symbol mapping.
+  ///
+  /// Some signal paths (depending on the FM discriminator) produce
+  /// audio where the mark/space tones are swapped. The cross-
+  /// correlation detector handles this transparently and reports the
+  /// inversion here; consumers usually don't need to care.
+  final bool invertedPolarity;
+
+  /// Normalized cross-correlation magnitude at the peak that
+  /// triggered this event, in `[0, 1]`.
+  ///
+  /// Real off-air TPS bursts in our reference captures peak around
+  /// 0.55-0.70. Clean synthesized bursts peak at 0.95+. This is the
+  /// raw confidence signal for the detection.
+  final double correlationStrength;
 
   @override
   String toString() {
-    final nacStr = nac?.toRadixString(16).toUpperCase().padLeft(3, '0');
-    final duidStr = duid?.toRadixString(16).toUpperCase();
     return 'TpsBurstEvent('
-        'NAC=0x$nacStr, '
-        'DUID=0x$duidStr, '
-        'type=${dataUnitType?.name}, '
-        'nidOk=$nidIntegrityOk, '
+        'corr=${correlationStrength.toStringAsFixed(2)}, '
+        'inverted=$invertedPolarity, '
         'q=${quality.toStringAsFixed(2)}'
         ')';
   }

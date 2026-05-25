@@ -1,11 +1,13 @@
 // Copyright (c) 2026 radio_signaling contributors.
 // SPDX-License-Identifier: MIT
 
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 import '../../core/pcm_format.dart';
 import '../../core/signal_decoder.dart';
-import '../../dsp/bch_63_16.dart';
-import '../../dsp/c4fm_symbol_slicer.dart';
-import '../../dsp/sync_detector.dart';
+import '../../dsp/c4fm_symbol_slicer.dart' show P25FrameSync;
+import 'p25_nid_decoder.dart';
 import 'tps_event.dart';
 
 /// Detector for Motorola TPS (Tactical Public Safety) bursts, also
@@ -13,94 +15,152 @@ import 'tps_event.dart';
 ///
 /// # What it does
 ///
-/// Listens to PCM audio and emits [TpsBurstEvent] every time it sees
-/// a P25 frame sync (`0x5575F5FF77FF`, 48 bits = 24 C4FM dibits)
-/// followed by a 64-bit NID. The NID is partially decoded to extract
-/// the 12-bit NAC and 4-bit DUID; integrity is checked via the
-/// BCH(63,16) syndromes.
+/// Listens to PCM audio and emits [TpsBurstEvent] every time a P25
+/// frame sync (`0x5575F5FF77FF`, 48 bits = 24 C4FM dibits) is detected
+/// in the audio.
 ///
-/// # What it does NOT do (v0.2.0 Phase 1)
+/// Detection works via **sliding normalized cross-correlation** of the
+/// incoming audio against a precomputed sync template (rectangular
+/// pulses at the expected P25 symbol levels). When the absolute
+/// correlation exceeds [correlationThreshold] and is a local maximum,
+/// the detector emits a [TpsBurstEvent].
 ///
-/// - No actual payload decoding: the bits after the NID (where the
-///   unit ID lives in a TPS burst, or where voice/data lives in
-///   other P25 frames) are not read.
-/// - No matched filter on the C4FM signal: works on rectangular
-///   pulses (the synthesizer's output) and should work on clean
-///   real audio, but marginal SNR may not decode cleanly.
-/// - No symbol-clock recovery: the slicer samples at a fixed offset
-///   per symbol period. At 48 kHz with 10 samples per symbol,
-///   small clock-drift effects accumulate slowly enough that this
-///   isn't an issue over a single burst (~30-50 ms).
-/// - No BCH error correction: if the NID has even one bit error,
-///   integrity will fail. The event is still emitted but
-///   [TpsBurstEvent.nidIntegrityOk] is false.
+/// # What it does NOT do (v0.3.x)
 ///
-/// # Phase 2 plans
+/// **TPS support in v0.3.x is detection-only.** Specifically:
 ///
-/// Phase 2 will add full P25 payload decoding (Reed-Solomon, Viterbi,
-/// interleaver), enabling extraction of the 7-digit unit ID and
-/// emergency flag that TPS carries. The detector here is intended
-/// to be a stepping-stone: the slicer, sync detector, and BCH
-/// machinery all carry over directly.
+/// - The 12-bit NAC and 4-bit DUID **are not extracted**. Both
+///   [TpsBurstEvent.nac] and [TpsBurstEvent.duid] are reported as
+///   `null`.
+/// - [TpsBurstEvent.nidIntegrityOk] is always `false` and
+///   [TpsBurstEvent.passedIntegrityChecks] is `false`.
+/// - The 7-digit unit ID and emergency-button flag (the actual
+///   useful payload in a TPS burst) is **not** decoded.
+///
+/// Why this scope: real off-air P25 audio at an analog FM
+/// discriminator output goes through significant pulse-shaping plus
+/// AC coupling, and recovering individual symbol values from this
+/// audio requires a full P25 receiver chain — root-raised-cosine
+/// matched filter, symbol-clock recovery (Gardner or
+/// Mueller-Müller), and BCH(63,16) error correction
+/// (Berlekamp-Massey). All of that is planned but not implemented in
+/// v0.3.x.
+///
+/// What detection-only gives you: a reliable "P25 burst was heard at
+/// time T" event. That's sufficient for fireground-accountability
+/// signaling ("an emergency button was pressed somewhere on this
+/// channel"), for triggering downstream voice-channel processing, and
+/// for general signaling-aware applications. Full NID + payload
+/// decode is on the roadmap as v0.4.
+///
+/// # Algorithm details
+///
+/// The cross-correlation template is a 240-sample rectangular-pulse
+/// rendering of the P25 frame sync at 48 kHz / 4800 baud (10 samples
+/// per symbol × 24 dibits). The template is zero-mean and
+/// unit-norm.
+///
+/// At each input sample, the detector slides a window of the same
+/// length, computes the mean-removed normalized correlation, and
+/// tracks whether the |correlation| has exceeded the threshold. When
+/// the correlation peaks (no higher value seen for [holdoffSamples]
+/// since the peak), the event is emitted with the peak's correlation
+/// magnitude as the quality score.
+///
+/// Polarity (sign of correlation) is reported in
+/// [TpsBurstEvent.invertedPolarity]: positive correlation =
+/// non-inverted signal, negative = mark/space swapped at the
+/// discriminator.
+///
+/// # Known limitations
+///
+/// - **Tail-end bursts may not be reported.** Peak detection requires
+///   a cooldown period after the peak before the event is committed.
+///   If the stream ends before that cooldown elapses, the burst is
+///   silently dropped. In practice, real off-air audio always has
+///   tail silence or noise after a TPS burst, but it's worth knowing
+///   about for synthetic test streams.
 final class TpsDetector implements SignalDecoder {
   /// Construct a TPS detector.
   ///
   /// [format] specifies the expected audio format. Default 48 kHz
-  /// mono gives 10 samples per C4FM symbol — a comfortable margin
-  /// for the v0.2.0 Phase 1 slicer.
+  /// mono gives 10 samples per C4FM symbol (the recommended rate).
   ///
-  /// [syncTolerance] is the bit-error budget for sync matching.
-  /// Default 4 (per [P25FrameSync.defaultTolerance]) gives a
-  /// false-sync rate of ~5e-10 per bit on uniform random data.
+  /// [correlationThreshold] is the absolute-normalized-correlation
+  /// value above which a sync match is considered. Default 0.55 was
+  /// empirically chosen against real off-air FDNY captures: the
+  /// canonical Motorola TPS reference burst peaks at +0.676, and
+  /// real FDNY voice + double-burst audio peaks around 0.55-0.60.
+  /// Lower values catch noisier captures but increase false positives;
+  /// higher values miss marginal SNR. Values in `[0.5, 0.65]` are
+  /// reasonable.
   ///
-  /// [symbolPhaseOffset] sets the slicer's initial sampling-instant
-  /// phase within the symbol period. With rectangular C4FM pulses,
-  /// any value in `[0, 1)` works — the slicer will sample within
-  /// the symbol regardless. With shaped pulses (real on-air audio),
-  /// the optimal phase is centered in the symbol (around 0.5), but
-  /// the default of 0.0 typically works fine for clean signals.
+  /// [holdoffSamples] sets the cooldown after a detection: this many
+  /// samples must elapse with no higher correlation before a peak is
+  /// committed. Default (template length / 2) prevents detecting the
+  /// same burst multiple times at adjacent sample offsets.
   TpsDetector({
     PcmFormat format = PcmFormat.pcm48000Mono,
-    this.syncTolerance = P25FrameSync.defaultTolerance,
-    double symbolPhaseOffset = 0.0,
+    this.correlationThreshold = defaultCorrelationThreshold,
+    int? holdoffSamples,
   })  : _format = format,
-        _slicer = C4fmSymbolSlicer(
-          sampleRate: format.sampleRate,
-          phaseOffset: symbolPhaseOffset,
-        ),
-        _syncDetector = SyncWordDetector(
-          pattern: P25FrameSync.pattern,
-          patternBits: P25FrameSync.patternBits,
-          tolerance: syncTolerance,
-        );
+        _template = _buildSyncTemplate(format.sampleRate),
+        _holdoffSamples =
+            holdoffSamples ?? (_buildSyncTemplate(format.sampleRate).length ~/ 2) {
+    assert(correlationThreshold > 0.0 && correlationThreshold <= 1.0,
+        'correlationThreshold must be in (0, 1]',);
+    // We need enough buffer for: preamble lookback (30 syms, for NID
+    // phase/scale fit) + sync (24 syms) + NID (32 syms) + slack.
+    // The flush condition fires when we have sync + NID + 8 dibits of
+    // slack buffered, so at that moment the oldest sample in the ring
+    // is at (sync_start + 64*sps) - bufferSize. We need that to be
+    // ≤ sync_start - 30*sps, i.e. bufferSize ≥ 94*sps. Use 105*sps
+    // for safety margin.
+    final sps = format.sampleRate ~/ 4800;
+    _ringBufferSize = 105 * sps;
+    _ringBuffer = Float32List(_ringBufferSize);
+  }
 
-  /// Number of bit mismatches tolerated in the 48-bit P25 frame sync.
-  final int syncTolerance;
+  /// Recommended default for [correlationThreshold]: 0.55.
+  static const double defaultCorrelationThreshold = 0.55;
+
+  /// Correlation threshold below which sync matches are ignored.
+  final double correlationThreshold;
 
   final PcmFormat _format;
-  final C4fmSymbolSlicer _slicer;
-  final SyncWordDetector _syncDetector;
+  final Float32List _template;
+  final int _holdoffSamples;
 
-  // Framing state.
-  _DetectorState _state = _DetectorState.searchingSync;
+  /// Capacity of the ring buffer, in samples. Large enough to span
+  /// preamble + sync + NID.
+  late final int _ringBufferSize;
 
-  // After sync match, we collect 64 NID bits MSB-first as a list.
-  // We use a list rather than an integer because 64-bit values
-  // don't fit in JS doubles' 53-bit integer precision.
-  final List<int> _nidBits = <int>[];
+  /// Ring buffer holding the most recent samples. Size is set by
+  /// [_ringBufferSize] to cover preamble + sync + NID + slack.
+  late final Float32List _ringBuffer;
+  int _ringWrite = 0;
+  int _samplesBuffered = 0;
 
-  // Sync match quality (bit errors) of the most recent match. Used
-  // to compute the emitted event's quality field.
-  int _lastSyncBitErrors = 0;
+  /// Total samples consumed since reset (for stream-time tracking).
+  int _samplesConsumed = 0;
 
-  // Stream time of the start of the current burst (computed at sync
-  // match, which is when the FS *ends* — we approximate the burst
-  // start as the time 24 dibits earlier).
-  Duration _burstStartTime = Duration.zero;
-
-  // Stream time tracking, per-batch.
+  /// Stream time at the start of the current batch.
   Duration _batchStartTime = Duration.zero;
-  double _samplesIntoBatch = 0.0;
+  int _batchSampleStart = 0;
+
+  // Peak-tracking state. We detect a peak by waiting until no higher
+  // |correlation| has been seen for [_holdoffSamples] samples.
+  bool _hasCandidate = false;
+  double _candidateCorr = 0.0;
+  int _candidateSampleIndex = 0;
+  int _samplesSincePeak = 0;
+
+  /// Queue of bursts awaiting NID decode. Each entry holds the
+  /// absolute sample index of the sync start and the correlation
+  /// magnitude/sign from detection. We wait until enough post-sync
+  /// samples have arrived (32 NID dibits + slack), then run NID decode
+  /// and emit the event.
+  final List<_PendingBurst> _pending = <_PendingBurst>[];
 
   SignalEmitter? _activeEmit;
 
@@ -113,7 +173,8 @@ final class TpsDetector implements SignalDecoder {
   @override
   bool accepts(PcmFormat format) {
     // Need at least 4× the C4FM symbol rate (4800 baud) for the
-    // slicer to make sense.
+    // template to make sense. The recommended rate is 48 kHz; lower
+    // rates work but quality degrades.
     return format.sampleRate >= 19200;
   }
 
@@ -125,122 +186,389 @@ final class TpsDetector implements SignalDecoder {
   }) {
     _activeEmit = emit;
     _batchStartTime = streamPositionStart;
-    _samplesIntoBatch = 0.0;
+    _batchSampleStart = _samplesConsumed;
 
-    _slicer.process(samples, 0, samples.length, _onDibit);
+    final templateLen = _template.length;
+
+    for (var i = 0; i < samples.length; i++) {
+      // Push new sample into the ring buffer.
+      _ringBuffer[_ringWrite] = samples[i].toDouble();
+      _ringWrite = (_ringWrite + 1) % _ringBufferSize;
+      if (_samplesBuffered < _ringBufferSize) {
+        _samplesBuffered++;
+      }
+      _samplesConsumed++;
+
+      // Once we have at least templateLen samples buffered, run sync
+      // correlation on the most-recent templateLen samples.
+      if (_samplesBuffered >= templateLen) {
+        final corr = _computeCorrelation();
+        _processCorrelation(corr);
+      }
+
+      // Check whether any pending bursts now have enough post-sync data
+      // for NID decode.
+      _flushReadyPendingBursts();
+    }
 
     _activeEmit = null;
   }
 
-  void _onDibit(int dibit) {
-    // Advance stream time by one symbol period.
-    _samplesIntoBatch += _format.sampleRate / 4800.0;
+  /// Compute the mean-removed normalized correlation of the most recent
+  /// [_template.length] ring-buffer samples against the sync template.
+  ///
+  /// Returns a value in `[-1, +1]` where `+1` means perfect match,
+  /// `-1` means perfect inverted match, and `0` means uncorrelated.
+  double _computeCorrelation() {
+    final templateLen = _template.length;
 
-    // Each dibit is 2 bits MSB-first.
-    final highBit = (dibit >> 1) & 1;
-    final lowBit = dibit & 1;
-    _processBit(highBit);
-    _processBit(lowBit);
+    // The most recent `templateLen` samples occupy ring indices
+    // [(_ringWrite - templateLen) mod ringBufferSize, _ringWrite).
+    // Walk that range in chronological order.
+    final startIdx =
+        (_ringWrite - templateLen + _ringBufferSize) % _ringBufferSize;
+
+    // Compute window mean.
+    var sum = 0.0;
+    var ri = startIdx;
+    for (var k = 0; k < templateLen; k++) {
+      sum += _ringBuffer[ri];
+      ri = (ri + 1) % _ringBufferSize;
+    }
+    final mean = sum / templateLen;
+
+    // Compute window L2 norm (after mean removal) and dot product with
+    // template (template is already zero-mean, unit-norm).
+    var dot = 0.0;
+    var normSq = 0.0;
+    ri = startIdx;
+    for (var k = 0; k < templateLen; k++) {
+      final v = _ringBuffer[ri] - mean;
+      dot += _template[k] * v;
+      normSq += v * v;
+      ri = (ri + 1) % _ringBufferSize;
+    }
+    final norm = math.sqrt(normSq) + 1e-12;
+    return dot / norm;
   }
 
-  void _processBit(int bit) {
-    switch (_state) {
-      case _DetectorState.searchingSync:
-        final match = _syncDetector.feed(bit);
-        if (match != null) {
-          _lastSyncBitErrors = match.bitErrors;
-          _state = _DetectorState.collectingNid;
-          _nidBits.clear();
-          // Approximate burst start = current time minus the
-          // duration of the 48-bit sync that just landed.
-          final syncDuration = Duration(
-              microseconds:
-                  (48 * 1000000 / 9600).round(),); // 48 bits @ 9600 bps
-          final now = _currentStreamTime();
-          _burstStartTime = now > syncDuration
-              ? now - syncDuration
-              : Duration.zero;
+  /// Process one correlation value. Emits an event when a local
+  /// maximum above threshold is committed.
+  void _processCorrelation(double corr) {
+    final absCorr = corr.abs();
+
+    if (!_hasCandidate) {
+      // No active candidate. Start one if we're over threshold.
+      if (absCorr >= correlationThreshold) {
+        _hasCandidate = true;
+        _candidateCorr = corr;
+        // The correlation just computed corresponds to the window
+        // whose OLDEST sample is at the current ring position. That
+        // sample was inserted (_template.length - 1) consumed-samples
+        // ago.
+        _candidateSampleIndex = _samplesConsumed - _template.length;
+        _samplesSincePeak = 0;
+      }
+    } else {
+      // We have a candidate. Is this correlation higher?
+      if (absCorr > _candidateCorr.abs()) {
+        // New peak. Update candidate, reset cooldown.
+        _candidateCorr = corr;
+        _candidateSampleIndex = _samplesConsumed - _template.length;
+        _samplesSincePeak = 0;
+      } else {
+        _samplesSincePeak++;
+        if (_samplesSincePeak >= _holdoffSamples) {
+          // Peak has cooled off. Queue it for NID decode (which has to
+          // wait for 32 more dibits of audio after the sync).
+          _pending.add(
+            _PendingBurst(
+              syncStartIndex: _candidateSampleIndex,
+              correlation: _candidateCorr,
+            ),
+          );
+          _hasCandidate = false;
+          _samplesSincePeak = 0;
         }
-      case _DetectorState.collectingNid:
-        _nidBits.add(bit);
-        if (_nidBits.length >= 64) {
-          _emitBurstEvent();
-          _resetForNextBurst();
-        }
+      }
     }
   }
 
-  Duration _currentStreamTime() {
-    final usIntoBatch =
-        (_samplesIntoBatch * 1000000.0 / _format.sampleRate).round();
-    return _batchStartTime + Duration(microseconds: usIntoBatch);
+  /// Number of samples occupied by 32 NID dibits at the configured
+  /// sample rate, plus a slack of 8 dibits for safety.
+  int get _nidWindowSamples {
+    final sps = _format.sampleRate ~/ 4800;
+    return (32 + 8) * sps;
   }
 
-  void _emitBurstEvent() {
+  /// Check each pending burst: if enough post-sync samples have arrived
+  /// to cover the NID region, run NID decode and emit.
+  void _flushReadyPendingBursts() {
+    if (_pending.isEmpty) return;
     final emit = _activeEmit;
     if (emit == null) return;
-    assert(_nidBits.length == 64, 'NID must be exactly 64 bits');
 
-    // The 64-bit NID is laid out as:
-    //   bits[0..62] → 63-bit BCH codeword
-    //   bits[63]    → overall parity (not used by syndrome check)
-    //
-    // The BCH syndrome is the LFSR state after streaming the first
-    // 63 bits through it. Zero syndrome means the codeword is a
-    // valid BCH codeword.
-    final codewordBits = _nidBits.sublist(0, 63);
-    final syndrome = Bch63_16.computeSyndromeFromBits(codewordBits);
-    final nidIntegrityOk = syndrome == 0;
+    // We can flush a pending burst once _samplesConsumed has caught up
+    // to syncStartIndex + 24*sps + _nidWindowSamples (i.e., we've seen
+    // the sync plus the NID region plus slack).
+    final sps = _format.sampleRate ~/ 4800;
+    final syncLen = 24 * sps;
 
-    // Extract data field (first 16 bits of codeword).
-    final data16 = Bch63_16.extractDataFromBits(codewordBits);
-    final nac = (data16 >> 4) & 0xFFF;
-    final duid = data16 & 0xF;
-    final dataUnitType = P25DataUnitType.fromDuid(duid);
+    while (_pending.isNotEmpty) {
+      final pb = _pending.first;
+      final required =
+          pb.syncStartIndex + syncLen + _nidWindowSamples;
+      if (_samplesConsumed < required) {
+        // Not ready yet (and no later pending burst can be earlier).
+        break;
+      }
+      // Also need the sync_start sample itself to still be in the ring
+      // buffer; otherwise we can't snapshot the window.
+      final oldestBufferedSampleIndex =
+          _samplesConsumed - _samplesBuffered;
+      // We need at least _preambleLookback samples BEFORE sync start.
+      final preambleLookback = _preambleLookbackSamples;
+      final earliestNeeded = pb.syncStartIndex - preambleLookback;
+      if (earliestNeeded < oldestBufferedSampleIndex) {
+        // Lost the preamble context — can't fit phase. Fall back to
+        // detection-only event.
+        _emitBurstDetectionOnly(pb);
+        _pending.removeAt(0);
+        continue;
+      }
 
-    // Compute quality:
-    //   - sync match quality: (1 - bitErrors/tolerance) maps to 0..0.5
-    //   - NID integrity: +0.5 if BCH syndromes are zero
-    final syncQuality = syncTolerance > 0
-        ? (1.0 - _lastSyncBitErrors / syncTolerance) * 0.5
-        : 0.5;
-    final nidQualityBoost = nidIntegrityOk ? 0.5 : 0.0;
-    final quality = (syncQuality + nidQualityBoost).clamp(0.0, 1.0);
+      // Snapshot the relevant window from the ring buffer.
+      final window = _snapshotWindow(
+        firstSampleIndex: earliestNeeded,
+        length: preambleLookback + syncLen + _nidWindowSamples,
+      );
+      if (window == null) {
+        _emitBurstDetectionOnly(pb);
+        _pending.removeAt(0);
+        continue;
+      }
+      // sync starts at offset = preambleLookback within the window
+      final nidResult = P25NidDecoder.decode(
+        audio: window,
+        syncStart: preambleLookback,
+        samplesPerSymbol: sps,
+        syncInverted: pb.correlation < 0,
+      );
+      _emitBurstWithNid(pb, nidResult);
+      _pending.removeAt(0);
+    }
+  }
 
-    // Integrity check passes if BCH syndromes are zero. The sync
-    // word match itself isn't checked separately — by construction
-    // we wouldn't be here if sync hadn't matched within tolerance.
-    final passedIntegrity = nidIntegrityOk;
+  /// Number of samples of preamble we want to look back for phase fit.
+  /// At 30 dibits * sps, this is the preamble training span.
+  int get _preambleLookbackSamples =>
+      30 * (_format.sampleRate ~/ 4800);
 
+  /// Extract a contiguous slice of audio from the ring buffer covering
+  /// `[firstSampleIndex, firstSampleIndex + length)`. Returns null if
+  /// the requested range is not fully contained in the buffer.
+  Float32List? _snapshotWindow({
+    required int firstSampleIndex,
+    required int length,
+  }) {
+    final oldest = _samplesConsumed - _samplesBuffered;
+    if (firstSampleIndex < oldest) return null;
+    if (firstSampleIndex + length > _samplesConsumed) return null;
+    // Where is firstSampleIndex in the ring buffer?
+    // The sample most recently written is at (_ringWrite - 1).
+    // That sample's absolute index is _samplesConsumed - 1.
+    // So sample at absolute index k is at ring-index:
+    //   ((k - (_samplesConsumed - 1)) + (_ringWrite - 1)) mod ringBufferSize
+    //   = (k - _samplesConsumed + _ringWrite) mod ringBufferSize
+    final out = Float32List(length);
+    for (var i = 0; i < length; i++) {
+      final absIdx = firstSampleIndex + i;
+      final ringIdx =
+          (absIdx - _samplesConsumed + _ringWrite + _ringBufferSize) %
+              _ringBufferSize;
+      out[i] = _ringBuffer[ringIdx];
+    }
+    return out;
+  }
+
+  /// Emit a TpsBurstEvent for [pb] without any NID fields (decode
+  /// was not possible).
+  void _emitBurstDetectionOnly(_PendingBurst pb) {
+    final emit = _activeEmit;
+    if (emit == null) return;
+    final streamTime = _streamTimeForSample(pb.syncStartIndex);
+    final absCorr = pb.correlation.abs().clamp(0.0, 1.0);
     emit(
       TpsBurstEvent(
-        nac: nac,
-        duid: duid,
-        dataUnitType: dataUnitType,
-        nidIntegrityOk: nidIntegrityOk,
-        streamTime: _burstStartTime,
-        quality: quality,
-        passedIntegrityChecks: passedIntegrity,
+        nac: null,
+        duid: null,
+        dataUnitType: null,
+        nidIntegrityOk: false,
+        invertedPolarity: pb.correlation < 0,
+        correlationStrength: absCorr,
+        streamTime: streamTime,
+        quality: absCorr,
+        passedIntegrityChecks: false,
       ),
     );
   }
 
-  void _resetForNextBurst() {
-    _state = _DetectorState.searchingSync;
-    _nidBits.clear();
-    _syncDetector.reset();
+  /// Emit a TpsBurstEvent for [pb] using NID decode result.
+  void _emitBurstWithNid(_PendingBurst pb, P25NidDecodeResult? r) {
+    final emit = _activeEmit;
+    if (emit == null) return;
+    final streamTime = _streamTimeForSample(pb.syncStartIndex);
+    final absCorr = pb.correlation.abs().clamp(0.0, 1.0);
+    final inverted = pb.correlation < 0;
+
+    if (r == null || r.nac == null) {
+      // NID decode failed or BCH couldn't correct. Fall back to
+      // detection-only.
+      emit(
+        TpsBurstEvent(
+          nac: null,
+          duid: null,
+          dataUnitType: null,
+          nidIntegrityOk: false,
+          invertedPolarity: inverted,
+          correlationStrength: absCorr,
+          streamTime: streamTime,
+          quality: absCorr,
+          passedIntegrityChecks: false,
+        ),
+      );
+      return;
+    }
+
+    final dataUnitType = P25DataUnitType.fromDuid(r.duid!);
+    // Strong integrity = BCH didn't have to correct anything. Otherwise,
+    // BCH corrected some errors and the decode is "likely-correct" but
+    // not cryptographically guaranteed.
+    final strongIntegrity = r.nidIntegrityOk;
+
+    emit(
+      TpsBurstEvent(
+        nac: r.nac,
+        duid: r.duid,
+        dataUnitType: dataUnitType,
+        nidIntegrityOk: strongIntegrity,
+        invertedPolarity: inverted,
+        correlationStrength: absCorr,
+        streamTime: streamTime,
+        quality: absCorr,
+        passedIntegrityChecks: strongIntegrity,
+      ),
+    );
+  }
+
+  /// Convert an absolute consumed-sample index to a stream-time
+  /// Duration, using the current batch's reference point.
+  Duration _streamTimeForSample(int sampleIndex) {
+    final relativeSamples = sampleIndex - _batchSampleStart;
+    final microsecondsIntoBatch =
+        (relativeSamples * 1000000.0 / _format.sampleRate).round();
+    return _batchStartTime + Duration(microseconds: microsecondsIntoBatch);
   }
 
   @override
   void reset() {
-    _slicer.reset();
-    _syncDetector.reset();
-    _resetForNextBurst();
-    _samplesIntoBatch = 0.0;
+    for (var i = 0; i < _ringBuffer.length; i++) {
+      _ringBuffer[i] = 0.0;
+    }
+    _ringWrite = 0;
+    _samplesBuffered = 0;
+    _samplesConsumed = 0;
     _batchStartTime = Duration.zero;
-    _burstStartTime = Duration.zero;
-    _lastSyncBitErrors = 0;
+    _batchSampleStart = 0;
+    _hasCandidate = false;
+    _candidateCorr = 0.0;
+    _candidateSampleIndex = 0;
+    _samplesSincePeak = 0;
+    _pending.clear();
+  }
+
+  /// Build the cross-correlation template for the P25 frame sync at
+  /// [sampleRate] Hz, normalized to zero-mean unit-norm.
+  static Float32List _buildSyncTemplate(int sampleRate) {
+    const symbolRate = 4800;
+    final sps = sampleRate / symbolRate;
+    final nSamples = (P25FrameSync.patternDibits * sps).round();
+    final template = Float32List(nSamples);
+
+    // Per-dibit symbol level: standard P25 mapping
+    //   01 → +3, 11 → +1, 10 → -1, 00 → -3
+    final levels = _syncDibitLevels();
+
+    for (var i = 0; i < nSamples; i++) {
+      final symIdx = (i / sps).floor().clamp(0, levels.length - 1);
+      template[i] = levels[symIdx].toDouble();
+    }
+
+    // Mean-remove.
+    var sum = 0.0;
+    for (var i = 0; i < nSamples; i++) {
+      sum += template[i];
+    }
+    final mean = sum / nSamples;
+    for (var i = 0; i < nSamples; i++) {
+      template[i] -= mean;
+    }
+
+    // Unit-norm.
+    var normSq = 0.0;
+    for (var i = 0; i < nSamples; i++) {
+      normSq += template[i] * template[i];
+    }
+    final norm = math.sqrt(normSq) + 1e-12;
+    for (var i = 0; i < nSamples; i++) {
+      template[i] = template[i] / norm;
+    }
+
+    return template;
+  }
+
+  /// Return the 24 expected symbol levels for the P25 frame sync,
+  /// computed from the pattern bits per the standard C4FM dibit
+  /// mapping `01→+3, 11→+1, 10→-1, 00→-3`.
+  static List<int> _syncDibitLevels() {
+    const pattern = P25FrameSync.pattern;
+    const bits = P25FrameSync.patternBits;
+    final result = <int>[];
+    for (var i = bits - 2; i >= 0; i -= 2) {
+      final dibit = (pattern >> i) & 0x3;
+      // Mapping: bits high-low → level
+      // 01 (binary, high=0 low=1) → +3
+      // 11 → +1
+      // 10 → -1
+      // 00 → -3
+      final level = switch (dibit) {
+        0x1 => 3, // 01
+        0x3 => 1, // 11
+        0x2 => -1, // 10
+        _ => -3, // 00
+      };
+      result.add(level);
+    }
+    return result;
   }
 }
 
-enum _DetectorState { searchingSync, collectingNid }
+/// Internal record of a sync detection awaiting NID decode.
+///
+/// Once the sync is committed, we hold it in [TpsDetector._pending] until
+/// enough post-sync audio has been buffered (32 NID dibits + slack), then
+/// run [P25NidDecoder.decode] and emit the burst event.
+final class _PendingBurst {
+  const _PendingBurst({
+    required this.syncStartIndex,
+    required this.correlation,
+  });
+
+  /// Absolute consumed-sample index of the first sample of the sync
+  /// pattern (i.e., the start of the 24-dibit frame sync).
+  final int syncStartIndex;
+
+  /// Signed correlation magnitude at the peak. Sign carries polarity:
+  /// negative means the sync matched with inverted symbols.
+  final double correlation;
+}

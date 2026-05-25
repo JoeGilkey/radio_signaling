@@ -15,9 +15,8 @@ import '../dsp/mdc1200_interleaver.dart';
 ///
 /// Full 112-bit interleaved MDC-1200 codewords matching the on-the-air
 /// layout: data + CRC + 8 redundancy bytes (zero-filled), passed
-/// through the 16×7 block interleaver, differentially encoded, and
-/// modulated as FSK at 1200/1800 Hz. The decoder in this package
-/// processes these as if they were real off-air audio.
+/// through the 16×7 block interleaver, and modulated as plain AFSK
+/// at 1200/1800 Hz (1200 Hz = mark = 1, 1800 Hz = space = 0).
 ///
 /// What this does **not** simulate:
 ///
@@ -32,10 +31,10 @@ import '../dsp/mdc1200_interleaver.dart';
 /// ## How it sounds
 ///
 /// The synthesized burst is a short tone-pair (1200/1800 Hz) at 1200
-/// baud with a leading preamble and a 40-bit sync word. At default
-/// settings it's about 125 ms long for a single-codeword burst
-/// (preamble 32 bits + sync 40 bits + codeword 112 bits + reference
-/// bit ≈ 185 bits at 833 µs/bit ≈ 154 ms, plus configurable silence
+/// baud with a leading alternating-tone preamble and a 40-bit sync
+/// word. At default settings it's about 154 ms long for a single-
+/// codeword burst (preamble 32 bits + sync 40 bits + codeword 112
+/// bits ≈ 184 bits at 833 µs/bit ≈ 153 ms, plus configurable silence
 /// padding).
 ///
 /// ## Example
@@ -229,7 +228,15 @@ final class Mdc1200Synthesizer {
   }
 
   /// Build the full bit stream: preamble + sync + data, then
-  /// differentially encode (XOR with previous) and modulate to PCM.
+  /// modulate directly to AFSK PCM.
+  ///
+  /// No differential encoding is applied: MDC-1200 is plain AFSK,
+  /// 1200 Hz = mark = 1, 1800 Hz = space = 0. Earlier revisions of
+  /// this synthesizer differentially encoded the bits before
+  /// modulation, which produced non-standard audio that real MDC
+  /// receivers can't decode. The C# reference decoder, on which
+  /// this package's algorithm is based, treats incoming bits as
+  /// direct data bits.
   static Float32List _modulate({
     required List<int> dataBits,
     required int preambleBits,
@@ -238,45 +245,22 @@ final class Mdc1200Synthesizer {
     required int leadingSilenceMs,
     required int trailingSilenceMs,
   }) {
-    // The preamble is data bits all set to 1. After differential
-    // encoding (rawBits[i] = rawBits[i-1] XOR dataBits[i]), this
-    // produces a sequence of alternating raw symbols — a square wave
-    // at half the baud rate. That's the constant-tone preamble real
-    // MDC-1200 transmits, and it's a strong reference signal for the
-    // slicer's symbol-clock recovery to lock onto.
-    final preamble = List<int>.filled(preambleBits, 1);
-    final syncBits = _packIntToBitsMsbFirst(syncPattern, syncPatternBits);
-    final allDataBits = <int>[...preamble, ...syncBits, ...dataBits];
-
-    // Differential encode: rawBits[i] = rawBits[i-1] XOR dataBits[i].
-    // Start with raw=0 (arbitrary but consistent with the decoder's
-    // first-bit reference behavior).
-    final rawBits = List<int>.filled(allDataBits.length, 0);
-    var prev = 0;
-    for (var i = 0; i < allDataBits.length; i++) {
-      final r = prev ^ allDataBits[i];
-      rawBits[i] = r;
-      prev = r;
+    // Build the preamble as alternating bits at the symbol rate.
+    // This transmits as alternating 1200/1800 Hz tones — the
+    // textbook MDC-1200 preamble.
+    final preamble = <int>[];
+    for (var i = 0; i < preambleBits; i++) {
+      preamble.add(i.isEven ? 1 : 0);
     }
+    final syncBits = _packIntToBitsMsbFirst(syncPattern, syncPatternBits);
+    final allBits = <int>[...preamble, ...syncBits, ...dataBits];
 
-    // The decoder uses the very first raw bit as its differential
-    // reference (it doesn't emit a decoded bit for it), so to make
-    // sure the first DATA bit recovered by the decoder is dataBits[0]
-    // and not dataBits[1], we prepend one extra raw bit to act as the
-    // reference. Choose 0 so that the first sliced symbol after
-    // differential decode equals rawBits[0] XOR 0 = rawBits[0] = the
-    // synthesizer's prev-XOR-allDataBits[0] = 0 XOR allDataBits[0] =
-    // allDataBits[0]. The slicer will see this extra symbol and treat
-    // it as the differential reference.
-    final rawBitsWithRef = <int>[0, ...rawBits];
-
-    // Modulate: each bit becomes one symbol-period of tone, mark for 1
-    // and space for 0. Use phase-continuous switching to avoid
-    // discontinuities (real MDC-1200 is MSK; this is a close enough
-    // approximation for synthetic test signals).
+    // Modulate: each bit becomes one symbol-period of tone, mark
+    // (1200 Hz) for 1 and space (1800 Hz) for 0. Phase-continuous
+    // switching avoids discontinuities at symbol boundaries.
     final samplesPerSymbol = sampleRate / 1200.0;
     final totalSymbolSamples =
-        (rawBitsWithRef.length * samplesPerSymbol).round();
+        (allBits.length * samplesPerSymbol).round();
     final leadSamples = (leadingSilenceMs * sampleRate / 1000).round();
     final trailSamples = (trailingSilenceMs * sampleRate / 1000).round();
     final out = Float32List(leadSamples + totalSymbolSamples + trailSamples);
@@ -289,8 +273,8 @@ final class Mdc1200Synthesizer {
     // symbol ends.
     var nextBoundary = samplesPerSymbol;
 
-    for (var bitIdx = 0; bitIdx < rawBitsWithRef.length; bitIdx++) {
-      final f = rawBitsWithRef[bitIdx] == 1 ? 1200.0 : 1800.0;
+    for (var bitIdx = 0; bitIdx < allBits.length; bitIdx++) {
+      final f = allBits[bitIdx] == 1 ? 1200.0 : 1800.0;
       final dPhase = 2.0 * math.pi * f / sampleRate;
       // Cap end at the last tone sample so we don't write into the
       // trailing-silence region.

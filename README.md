@@ -7,24 +7,25 @@ Pure-Dart decoders for public-safety radio signaling protocols from PCM
 audio. No FFI, no native code, no audio capture, no playback. You push
 mono PCM into a `DecoderBus`; it emits a stream of decoded events.
 
-> **v0.2 status**: the MDC-1200 decoder implements the full
-> on-the-air codeword layout (16×7 block de-interleaver, 112-bit
-> codewords, LSB-first packing, verified CRC parameters). The new
-> TPS detector (Motorola TPS / P25 Phase 1 control-channel bursts
-> over analog FM) detects P25 frame syncs and partially decodes
-> the NID for NAC and DUID. Neither decoder has yet been validated
-> against real off-air audio — synthetic round-trip and protocol
-> semantics are verified, but real-world success rate is unknown
-> until field captures are tested. The CRC parameters and BCH
-> generator polynomial are both verified against independent
-> reference computations.
+> **v0.3 status**: both decoders have been validated against real
+> off-air audio captures. The MDC-1200 multi-phase decoder reliably
+> decodes 4 reference captures (mixed SNR, multiple radios). The TPS
+> detector reliably finds P25 frame syncs in canonical Motorola TPS
+> audio and the FDNY "double TPS packet" pattern using cross-
+> correlation. **TPS NID extraction (NAC/DUID/payload) is not yet
+> implemented** — accurate symbol decoding from FM-discriminator
+> audio requires a full P25 receiver chain (RRC matched filter +
+> symbol clock recovery + BCH error correction), which is planned
+> for v0.4. The MDC-1200 synthesizer no longer round-trips against
+> the corrected decoder; that's its own piece of work. See CHANGELOG
+> for details.
 
 ## Status
 
 | Protocol     | Status | Notes                                                                |
 | ------------ | ------ | -------------------------------------------------------------------- |
-| MDC-1200     | v0.1   | Full protocol layout; awaiting real-audio validation.                |
-| TPS / P25 Phase 1 | v0.2 detect-only | Frame sync + NID (NAC, DUID, integrity); no payload yet. |
+| MDC-1200     | v0.3   | Multi-phase decoder validated against real off-air audio (4 captures). Synthesizer round-trip currently broken; see CHANGELOG. |
+| TPS / P25 Phase 1 | v0.3 detect-only | Cross-correlation sync detection validated against real FDNY audio. **NID extraction (NAC/DUID/payload) not yet implemented** — see CHANGELOG. |
 | Fireground   | stub   | API committed; implementation pending future version.                |
 | DTMF         | —      | Future.                                                              |
 | Two-tone seq | —      | Future.                                                              |
@@ -33,7 +34,7 @@ mono PCM into a `DecoderBus`; it emits a stream of decoded events.
 
 ```yaml
 dependencies:
-  radio_signaling: ^0.2.0
+  radio_signaling: ^0.3.0
 ```
 
 ## Quickstart
@@ -69,7 +70,7 @@ final bus = DecoderBus(format: PcmFormat.pcm22050Mono)
   ..register(FiregroundDecoder()); // no-op in v0.1; harmless to register
 ```
 
-### TPS / P25 Phase 1 detection (v0.2)
+### TPS / P25 Phase 1 detection (v0.3, detect-only)
 
 For Motorola TPS bursts (P25 Phase 1 data bursts over an analog FM
 channel, as used by FDNY and many other fireground systems):
@@ -84,10 +85,13 @@ void main() {
     ..register(TpsDetector());
 
   bus.signals.listen((s) {
-    if (s is TpsBurstEvent && s.passedIntegrityChecks) {
-      print('TPS burst: NAC=0x${s.nac?.toRadixString(16)} '
-            'type=${s.dataUnitType?.name} '
-            'at ${s.streamTime.inMilliseconds}ms');
+    if (s is TpsBurstEvent) {
+      // v0.3 reports detection only — NAC/DUID/payload are not
+      // extracted. The detection itself is the useful signal:
+      // "a TPS burst happened on this channel at this time."
+      print('TPS burst at ${s.streamTime.inMilliseconds}ms '
+            '(corr=${s.correlationStrength.toStringAsFixed(2)}, '
+            'inverted=${s.invertedPolarity})');
     }
   });
 
@@ -96,10 +100,17 @@ void main() {
 }
 ```
 
-The detector reports the NAC (Network Access Code, 12 bits) and the
-data-unit type (TSBK, HDU, LDU, etc.) from the NID. v0.2 does *not*
-extract the 7-digit unit ID or emergency flag from the payload — that
-requires the full P25 decoder planned for v0.3.
+In v0.3 the detector reports detection only — `nac`, `duid`,
+`dataUnitType` are always `null`, and `nidIntegrityOk` /
+`passedIntegrityChecks` are always `false`. The useful detection
+signal is the event existing at all, plus its `correlationStrength`
+(typically 0.55-0.70 on real off-air audio, 0.9+ on clean synthesizer
+output) and `invertedPolarity` flag.
+
+NID extraction (the 12-bit NAC, 4-bit DUID, and 7-digit unit ID
+payload) requires a full P25 receiver chain — root-raised-cosine
+matched filter, symbol-clock recovery, BCH(63,16) error correction —
+and is planned for v0.4.
 
 ## What it's for, and what it's not
 
@@ -114,9 +125,9 @@ over HTTP (use `http` or the audio-player packages), or full
 trunked-control-channel decoding for P25, DMR, NXDN — those are
 much larger projects than this package.
 
-P25 *detection-and-NID* is in scope as of v0.2 (see TPS section
-below); full P25 voice/data decoding remains out of scope and would
-warrant its own package.
+P25 *frame-sync detection* is in scope as of v0.3 (see TPS section
+above); NID decoding is planned for v0.4; full P25 voice/data
+decoding remains out of scope and would warrant its own package.
 
 ## Why MDC-1200 first
 
@@ -187,46 +198,63 @@ Each decoder is a `SignalDecoder` — a stateful streaming object that
 consumes PCM and emits `DecodedSignal` subclasses. Decoders are
 chunk-size agnostic and reset-safe.
 
-Inside `Mdc1200Decoder` (Goertzel demodulator path):
+Inside `Mdc1200Decoder` (multi-phase demodulator, the default):
 
 ```
-PCM ─► FskSymbolSlicer ─► raw bits ─► (differential decode) ─► data bits
-       (Goertzel x2)                                              │
-                                                                  ▼
-                                                          SyncWordDetector
-                                                                  │
-                                                                  ▼
-                                                    112-bit codeword buffer
-                                                                  │
-                                                                  ▼
-                                                      Mdc1200Interleaver
-                                                       (16×7 de-interleave)
-                                                                  │
-                                                                  ▼
-                                                      CRC-16 verification
-                                                                  │
-                                                                  ▼
-                                                          Mdc1200Event
+PCM ─► MultiPhaseFskDemod ─► 5 parallel bit streams
+       (5 phases × NLProc)         │
+                                   ▼
+                          5 × Mdc1200FramingPipeline
+                                   │
+                            (each pipeline:)
+                                   │
+                       SyncWordDetector (direct OR inverted)
+                                   │
+                                   ▼
+                         112-bit codeword buffer
+                                   │
+                                   ▼
+                       Mdc1200Interleaver (16×7)
+                                   │
+                                   ▼
+                           CRC-16 verification
+                                   │
+                                   ▼
+                              Mdc1200Event
 ```
 
-A second demodulator path, `Mdc1200Demodulator.multiPhase`, is
-exposed in the API. It runs five independent demod pipelines at
-staggered phase offsets — each phase has its own sync detector,
-codeword buffer, and CRC check. Whichever phase aligns with the
-transmitted symbol clock emits the event; the others produce noise
-that never matches sync.
+Five independent demod pipelines run at phase offsets of 72° each
+across one symbol period. Whichever phase aligns with the transmitted
+symbol clock produces coherent bits that pass sync detection and CRC;
+the other four produce noise that never matches sync. Each pipeline
+also checks for an inverted sync match (some real signal paths flip
+demodulator polarity); on an inverted match all subsequent bits are
+XORed with 1 before storage.
 
-The multi-phase demod is a verbatim port of a working production C#
-decoder that targets 8000 Hz real off-air audio. **On this package's
-clean synthesizer output it currently produces an incorrect bit
-pattern**, and its integration test is `skip`-marked pending
-validation against captured Motorola bursts. The API is exposed for
-experimentation; use `Mdc1200Demodulator.goertzel` (the default) for
-anything you depend on.
+A second demodulator path, `Mdc1200Demodulator.goertzel`, uses two
+Goertzel filters at 1200/1800 Hz with Mueller-Müller-style symbol-
+clock recovery. It round-trips against the package's synthesizer
+under the old protocol model but doesn't reliably decode real off-air
+audio (coherent clock recovery fails to lock on signals with noise
+and amplitude variation). Kept available as a fallback for
+clean-synthetic test scenarios; not recommended for production.
 
 ## Testing
 
-The package ships a synthesizer in a separate import for unit tests:
+Decoder integration tests use real off-air audio captures stored
+under `test/data/`. See `test/data/README.md` for file provenance and
+expected decodes per file.
+
+```dart
+// From test/decoders/mdc1200_real_audio_test.dart:
+final wav = loadTestWav('mdc1200_burst.wav');
+final bus = DecoderBus(format: wav.format)
+  ..register(Mdc1200Decoder(format: wav.format));
+final signals = await _runWithAudio(bus, wav.samples);
+// Asserts that unit 6513 PTT-ID(pre) appears among emitted events.
+```
+
+The package also ships a synthesizer in a separate import:
 
 ```dart
 import 'package:radio_signaling/tools.dart';
@@ -239,6 +267,13 @@ The synthesizer produces full 112-bit interleaved MDC-1200 codewords
 matching the on-the-air protocol layout. The 64 bits of inner-code
 redundancy per codeword are synthesized as zeros (real radios fill
 these with parity bits; the decoder discards them either way).
+
+> **Note (v0.3):** The synthesizer does not currently round-trip
+> through the decoder. The decoder was rewritten in v0.3 to match a
+> working C# reference (and to actually decode real off-air audio);
+> the synthesizer still emits audio under the old model. Resolving
+> synthesizer fidelity is tracked in CHANGELOG. For decoder
+> integration testing, use the real-audio fixtures in `test/data/`.
 
 ## Platforms
 

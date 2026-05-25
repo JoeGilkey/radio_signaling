@@ -67,9 +67,9 @@ final class C4fmSymbolSlicer {
     this.symbolRate = 4800,
     double phaseOffset = 0.0,
   })  : assert(sampleRate >= 19200,
-            'sampleRate must be at least 4× symbolRate'),
+            'sampleRate must be at least 4× symbolRate',),
         assert(phaseOffset >= 0.0 && phaseOffset < 1.0,
-            'phaseOffset must be in [0, 1)'),
+            'phaseOffset must be in [0, 1)',),
         _samplesPerSymbol = sampleRate / symbolRate,
         _phaseOffset = phaseOffset,
         _nextSampleInstant = phaseOffset * (sampleRate / symbolRate);
@@ -185,25 +185,31 @@ final class C4fmSymbolSlicer {
 /// Map a dibit value (0..3) to its nominal C4FM symbol level
 /// (+1, +3, -1, -3 in units of the inner-symbol deviation).
 ///
+/// Uses the standard P25 (TIA-102) bit-pattern to deviation mapping:
+///   00 → -3 (-1800 Hz deviation, "high negative")
+///   01 → +3 (+1800 Hz deviation, "high positive")
+///   10 → -1 (-600 Hz deviation, "low negative")
+///   11 → +1 (+600 Hz deviation, "low positive")
+///
 /// Use for synthesis or for level-based reasoning about the slicer's
 /// expected output.
 int c4fmDibitToSymbol(int dibit) {
   assert(dibit >= 0 && dibit <= 3, 'dibit must be 0..3');
   return switch (dibit) {
-    0x0 => 1, // +600 Hz deviation
-    0x1 => 3, // +1800 Hz deviation
-    0x2 => -1, // -600 Hz deviation
-    _ => -3, // -1800 Hz deviation
+    0x0 => -3, // 00: -1800 Hz deviation
+    0x1 => 3, // 01: +1800 Hz deviation
+    0x2 => -1, // 10: -600 Hz deviation
+    _ => 1, // 11: +600 Hz deviation
   };
 }
 
 /// Inverse of [c4fmDibitToSymbol]: map a symbol level back to dibit.
 int c4fmSymbolToDibit(int symbol) {
   return switch (symbol) {
-    1 => 0x0,
+    -3 => 0x0,
     3 => 0x1,
     -1 => 0x2,
-    -3 => 0x3,
+    1 => 0x3,
     _ => throw ArgumentError('Invalid C4FM symbol level: $symbol'),
   };
 }

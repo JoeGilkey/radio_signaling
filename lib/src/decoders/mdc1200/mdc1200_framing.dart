@@ -8,8 +8,8 @@ import '../../dsp/mdc1200_interleaver.dart';
 import '../../dsp/sync_detector.dart';
 import 'mdc1200_event.dart';
 
-/// Per-stream framing pipeline for MDC-1200: differential decode →
-/// sync detection → 112-bit codeword collection → de-interleave →
+/// Per-stream framing pipeline for MDC-1200: sync detection (direct
+/// or inverted) → 112-bit codeword collection → de-interleave →
 /// CRC check → emission.
 ///
 /// One instance handles one bit stream. The Goertzel-based decoder
@@ -18,7 +18,27 @@ import 'mdc1200_event.dart';
 /// offsets are statistically independent and must not be mixed in
 /// the same shift register.
 ///
-/// This class doesn't know about audio — it consumes raw demodulated
+/// ## Inverted sync handling
+///
+/// The MDC-1200 air protocol does **not** specify a demodulator
+/// polarity — different receivers might assign 1200 Hz → 1 and
+/// others 1200 Hz → 0. The framing layer accepts both: each
+/// incoming bit feeds two parallel sync detectors, one looking for
+/// the standard pattern `0x07092a446f`, the other looking for the
+/// bit-inverted pattern. Whichever matches first wins; subsequent
+/// bits are XORed with an `_invert` flag set when the inverted
+/// detector matched.
+///
+/// ## No differential decoding
+///
+/// Earlier revisions of this pipeline differentially decoded
+/// incoming bits (`dataBit = rawBit ^ prevRawBit`). That was wrong:
+/// real MDC-1200 transmissions are plain AFSK with no differential
+/// encoding (verified against a working production C# decoder and
+/// against four real off-air audio captures). The pipeline now
+/// passes bits through directly to the sync detector.
+///
+/// This class doesn't know about audio — it consumes demodulated
 /// bits and emits decoded events. See [Mdc1200Decoder] for the
 /// audio-side wiring.
 final class Mdc1200FramingPipeline {
@@ -26,19 +46,28 @@ final class Mdc1200FramingPipeline {
   ///
   /// [syncTolerance] is the bit-error budget for sync-word matching.
   /// [onEvent] is invoked when a complete frame (single or double
-  /// codeword) has been collected and CRC-verified or speculatively
-  /// emitted.
+  /// codeword) has been collected and CRC-verified.
   Mdc1200FramingPipeline({
     required int syncTolerance,
     required this.onEvent,
-  }) : _syncDetector = SyncWordDetector(
+  })  : _syncDetector = SyncWordDetector(
           pattern: _syncPattern,
+          patternBits: _syncPatternBits,
+          tolerance: syncTolerance,
+        ),
+        _invertedSyncDetector = SyncWordDetector(
+          pattern: _invertedSyncPattern,
           patternBits: _syncPatternBits,
           tolerance: syncTolerance,
         );
 
   /// MDC-1200 sync word: 40 bits, 0x07092a446f.
   static const int _syncPattern = 0x07092a446f;
+
+  /// Bit-inverted sync pattern (40 bits of 0x07092a446f XOR
+  /// 0xFFFFFFFFFF). Used to detect demodulator-polarity-inverted
+  /// signals.
+  static const int _invertedSyncPattern = 0xF8F6D5BB90;
 
   /// Bits in the sync word.
   static const int _syncPatternBits = 40;
@@ -60,10 +89,11 @@ final class Mdc1200FramingPipeline {
   final void Function(Mdc1200FrameDecode decode) onEvent;
 
   final SyncWordDetector _syncDetector;
+  final SyncWordDetector _invertedSyncDetector;
 
-  // Previous raw symbol for differential decoding.
-  int _prevRawBit = 0;
-  bool _haveDifferentialReference = false;
+  // Whether subsequent bits should be inverted before storage,
+  // because we matched the inverted sync pattern.
+  bool _invert = false;
 
   // Framing state.
   _State _state = _State.searchingSync;
@@ -77,33 +107,39 @@ final class Mdc1200FramingPipeline {
   String _heldPrimaryUnitId = '';
   double _heldPrimaryAvgQuality = 0.0;
 
-  /// Feed one raw (modulated) symbol bit and its per-symbol confidence
-  /// (0..1). The pipeline does differential decoding internally.
-  void feedRawBit(int rawBit, double quality) {
-    if (!_haveDifferentialReference) {
-      _prevRawBit = rawBit;
-      _haveDifferentialReference = true;
-      return;
-    }
-    final dataBit = rawBit ^ _prevRawBit;
-    _prevRawBit = rawBit;
-
+  /// Feed one demodulated bit and its per-symbol confidence (0..1).
+  ///
+  /// Unlike older revisions, this does NOT do differential decoding —
+  /// real MDC-1200 is plain AFSK and the bits arrive as data bits
+  /// directly. See class docs for context.
+  void feedBit(int bit, double quality) {
     switch (_state) {
       case _State.searchingSync:
-        final match = _syncDetector.feed(dataBit);
-        if (match != null) {
+        // Feed the bit to both detectors. Whichever fires first
+        // wins; on a tie the direct match takes precedence.
+        final directMatch = _syncDetector.feed(bit);
+        final invertedMatch = _invertedSyncDetector.feed(bit);
+        if (directMatch != null) {
+          _invert = false;
+          _state = _State.collectingPrimary;
+          _bits.clear();
+          _qualities.clear();
+        } else if (invertedMatch != null) {
+          _invert = true;
           _state = _State.collectingPrimary;
           _bits.clear();
           _qualities.clear();
         }
       case _State.collectingPrimary:
-        _bits.add(dataBit);
+        final stored = _invert ? (bit ^ 1) : bit;
+        _bits.add(stored);
         _qualities.add(quality);
         if (_bits.length >= _codewordBits) {
           _handlePrimaryComplete();
         }
       case _State.collectingSecondary:
-        _bits.add(dataBit);
+        final stored = _invert ? (bit ^ 1) : bit;
+        _bits.add(stored);
         _qualities.add(quality);
         if (_bits.length >= _codewordBits) {
           _handleSecondaryComplete();
@@ -193,14 +229,14 @@ final class Mdc1200FramingPipeline {
     _bits.clear();
     _qualities.clear();
     _syncDetector.reset();
+    _invertedSyncDetector.reset();
     _heldPrimaryBytes = null;
+    _invert = false;
   }
 
   /// Clear all state. Called by the decoder's [reset].
   void reset() {
     _resetForNextBurst();
-    _haveDifferentialReference = false;
-    _prevRawBit = 0;
   }
 }
 

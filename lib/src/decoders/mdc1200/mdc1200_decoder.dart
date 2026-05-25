@@ -12,25 +12,28 @@ import 'mdc1200_framing.dart';
 ///
 /// # Protocol
 ///
-/// MDC-1200 (also known as Stat-Alert) is a 1200-baud MSK signaling
+/// MDC-1200 (also known as Stat-Alert) is a 1200-baud AFSK signaling
 /// protocol on analog FM voice channels. Tones are 1200 Hz (mark) and
 /// 1800 Hz (space). A burst consists of:
 ///
-/// 1. **Preamble** (24–56 bits): a known pattern for clock recovery.
-///    Differentially encoded, so it appears as a constant tone in
-///    the raw modulated symbols.
+/// 1. **Preamble** (24–56 bits): a known alternating pattern at the
+///    symbol rate, transmitted as alternating 1200/1800 Hz tones —
+///    a strong reference for the demodulator to lock onto.
 /// 2. **Sync word** (40 bits, `0x07092a446f`): marks the start of
-///    the codeword.
+///    the codeword. The framing layer also accepts the bit-inverted
+///    sync pattern to handle signal paths with reversed demodulator
+///    polarity.
 /// 3. **Codeword** (112 bits): interleaved 16×7 block. After
 ///    de-interleaving and LSB-first byte packing, the first 6 bytes
 ///    are 4 data bytes + 2 CRC bytes; the remaining 8 bytes are
 ///    block-code redundancy that this decoder discards (CRC is the
 ///    only integrity check).
 ///
-/// Per-symbol bits are differentially encoded: the modulator XORs
-/// each bit with the previous bit before transmission. The framing
-/// pipeline recovers data bits by XORing successive raw symbol
-/// decisions.
+/// No differential encoding: bits at the demodulator output are
+/// data bits, fed directly to the sync detector and codeword
+/// accumulator. This matches the protocol as implemented by a
+/// working production C# decoder and verified against real off-air
+/// audio.
 ///
 /// Double-packet frames carry a primary codeword followed immediately
 /// by a secondary codeword (no second preamble or sync). Certain
@@ -43,19 +46,18 @@ import 'mdc1200_framing.dart';
 ///
 /// Two demodulators are available — see the [demodulator] parameter.
 ///
-/// - [Mdc1200Demodulator.goertzel] (default): two Goertzel filters at
-///   1200/1800 Hz drive a Mueller-Müller-style symbol-clock recovery.
-///   Best at clean SNR. Requires the slicer to lock onto the preamble.
-///   One framing pipeline.
-/// - [Mdc1200Demodulator.multiPhase]: five parallel non-coherent
-///   demodulators at staggered phase offsets, each feeding its own
-///   framing pipeline. Whichever phase happens to align with the
-///   transmitted symbol clock wins. Simpler internally, robust to
-///   burst transients, but slightly lower SNR margin in steady state.
-///
-/// At clean SNR both work identically. The multi-phase demod is the
-/// recommended fallback if real-world testing shows the Goertzel
-/// has trouble locking on a particular signal source.
+/// - [Mdc1200Demodulator.multiPhase] (default): five parallel
+///   non-coherent demodulators at staggered phase offsets, each
+///   feeding its own framing pipeline. Whichever phase happens to
+///   align with the transmitted symbol clock wins. Verified against
+///   real off-air audio captures. Recommended for production use.
+/// - [Mdc1200Demodulator.goertzel]: two Goertzel filters at 1200/1800
+///   Hz drive a Mueller-Müller-style symbol-clock recovery. Round-
+///   trips against the synthesizer's perfectly-aligned signals but
+///   typically does NOT decode real off-air audio reliably (the
+///   coherent clock recovery fails to lock on real signals with
+///   noise and amplitude variation). Kept as a fallback for clean
+///   synthetic test scenarios.
 ///
 /// # References
 ///
@@ -71,12 +73,13 @@ final class Mdc1200Decoder implements SignalDecoder {
   /// the threshold used by working production decoders. Values above
   /// 8 are not recommended (false-sync risk dominates).
   ///
-  /// [demodulator] selects between Goertzel (default) and multi-phase
-  /// non-coherent. See the class-level docs.
+  /// [demodulator] selects between multi-phase non-coherent (default,
+  /// validated against real audio) and Goertzel (clean-synthetic-only
+  /// fallback). See the class-level docs.
   Mdc1200Decoder({
     PcmFormat format = PcmFormat.pcm22050Mono,
     this.syncTolerance = 5,
-    this.demodulator = Mdc1200Demodulator.goertzel,
+    this.demodulator = Mdc1200Demodulator.multiPhase,
   })  : _format = format,
         _goertzelSlicer = demodulator == Mdc1200Demodulator.goertzel
             ? FskSymbolSlicer(
@@ -159,7 +162,7 @@ final class Mdc1200Decoder implements SignalDecoder {
   void _onGoertzelSymbol(SlicedSymbol symbol) {
     _samplesIntoBatch += _samplesPerSymbol;
     // Single pipeline (index 0) for Goertzel mode.
-    _pipelines[0].feedRawBit(symbol.bit, symbol.quality);
+    _pipelines[0].feedBit(symbol.bit, symbol.quality);
   }
 
   void _onMultiPhaseBit(int demodIndex, int bit) {
@@ -173,7 +176,7 @@ final class Mdc1200Decoder implements SignalDecoder {
     if (demodIndex == 0) {
       _samplesIntoBatch += _samplesPerSymbol;
     }
-    _pipelines[demodIndex].feedRawBit(bit, 0.7);
+    _pipelines[demodIndex].feedBit(bit, 0.7);
   }
 
   void _onFrameDecode(Mdc1200FrameDecode decode) {
@@ -221,22 +224,24 @@ final class Mdc1200Decoder implements SignalDecoder {
 
 /// Demodulator choices for [Mdc1200Decoder].
 enum Mdc1200Demodulator {
-  /// Two Goertzel filters + Mueller-Müller-style symbol-clock recovery.
-  /// Default. Best at clean SNR. Validated against synthetic
-  /// codewords end-to-end. See [FskSymbolSlicer].
+  /// Two Goertzel filters + Mueller-Müller-style symbol-clock
+  /// recovery.
+  ///
+  /// **Round-trips against the package's synthesizer under the old
+  /// pre-v0.3 protocol model. Does NOT decode real off-air audio
+  /// reliably** — coherent clock recovery fails to lock on real
+  /// signals with noise and amplitude variation. Kept available as a
+  /// fallback for clean-synthetic test scenarios; not recommended for
+  /// production. See [FskSymbolSlicer].
   goertzel,
 
   /// Five parallel non-coherent demodulators at staggered phase
   /// offsets, each feeding its own framing pipeline. No clock
-  /// recovery needed (one of the phases wins).
+  /// recovery needed (one of the five phases wins).
   ///
-  /// **v0.1 status: pending real-audio validation.** This demodulator
-  /// is a port of a working production C# decoder, but its FIR was
-  /// tuned for real off-air audio (typically at 8000 Hz). On clean
-  /// synthesizer output it currently produces an incorrect bit
-  /// pattern, so the integration test for it is skipped. The API is
-  /// exposed for experimentation with real audio sources. Use
-  /// [goertzel] unless you have a specific reason to try this.
-  /// See [MultiPhaseFskDemod].
+  /// **Default. Validated against four real off-air audio captures.**
+  /// Algorithm structure derived from a working production C# decoder,
+  /// verified to produce matching unit IDs against a Python port of
+  /// that decoder. See [MultiPhaseFskDemod].
   multiPhase,
 }
